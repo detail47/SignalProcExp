@@ -4,7 +4,8 @@ FS = free_fall.fs;
 c = 3e8;
 fc = 24e9;
 lambda = c / fc;
-signal = reshape(free_fall.signal1 + 1j * free_fall.signal2, 1, []);
+% 本次自由落体实验约定下落为正，使用 I-jQ 使下落回波对应正多普勒。
+signal = reshape(free_fall.signal1 - 1j * free_fall.signal2, 1, []);
 signal = signal - mean(signal);
 N = numel(signal);
 assert(N >= 3 && all(isfinite(signal)) && sum(abs(signal).^2) > 0, ...
@@ -15,23 +16,24 @@ tau = t - t_center;
 duration = t(end) - t(1);
 
 %% CZT 估计观测中点的中心速度
-% 与 Job4_estimateG 一致，搜索正多普勒频率；加速度保留正负号。
+% 保留双边频谱，按复信号的相位变化估计有符号速度和加速度。
 % 对称 Hann 窗突出观测中点附近的频率，减小端点的影响。
 window = 0.5 - 0.5 * cos(2*pi*(0:N-1)/(N-1));
 windowed_signal = signal .* window;
 fft_freq = (-floor(N/2):ceil(N/2)-1) * (FS/N);
 fft_power = abs(fftshift(fft(windowed_signal))).^2;
-fft_power(fft_freq <= 0) = 0;
 [~, coarse_idx] = max(fft_power);
 coarse_freq = fft_freq(coarse_idx);
 
 accel_limit = 50;                  % 加速度范围
-accel_step = 0.01;                 % 加速度网格间隔 (m/s^2)
+% 粗网格随观测时长调整，随后在峰值附近连续优化。
+accel_intervals = ceil(accel_limit / min(0.5, lambda/(10*duration^2)));
+accel_step = accel_limit / accel_intervals;
 freq_resolution = FS / N;
 % 覆盖最大加速度在半个观测时长内造成的频率变化及 FFT 峰误差。
 freq_half_width = max(2*freq_resolution, ...
     (2/lambda)*accel_limit*duration/2);
-czt_f_low = max(0, coarse_freq - freq_half_width);
+czt_f_low = max(-FS/2, coarse_freq - freq_half_width);
 czt_f_high = min(FS/2, coarse_freq + freq_half_width);
 czt_points = 4097;
 czt_df = (czt_f_high - czt_f_low) / (czt_points - 1);
@@ -52,12 +54,12 @@ fprintf('CZT 中心速度估计: %.6f m/s (t = %.6f s)\n', ...
 % CZT 使用从零开始的采样时刻，仅引入与速度有关的常相位，不影响功率。
 velocity_resolution = lambda * freq_resolution / 2;
 velocity_half_width = accel_limit*duration/2 + 2*velocity_resolution;
-velocity_low = max(0, center_velocity - velocity_half_width);
+velocity_low = max(-lambda*FS/4, center_velocity - velocity_half_width);
 velocity_high = min(lambda*FS/4, center_velocity + velocity_half_width);
 velocity_points = max(3, ceil((velocity_high-velocity_low) / ...
     (velocity_resolution/16)) + 1);
 velocity_grid = linspace(velocity_low, velocity_high, velocity_points);
-accel_grid = -accel_limit:accel_step:accel_limit;
+accel_grid = linspace(-accel_limit, accel_limit, 2*accel_intervals+1);
 matched_f_low = 2*velocity_grid(1)/lambda;
 matched_df = 2*(velocity_grid(2)-velocity_grid(1))/lambda;
 matched_w = exp(-1j*2*pi*matched_df/FS);
@@ -77,13 +79,30 @@ end
 [accel_idx, velocity_idx] = ind2sub(size(filter_power), peak_idx);
 velocity_est = velocity_grid(velocity_idx);
 accel_est = accel_grid(accel_idx);
+
+% 以网格间距为单位优化两个参数，限制在粗峰附近及原搜索范围内。
+grid_peak = [velocity_est, accel_est];
+grid_step = [velocity_grid(2)-velocity_grid(1), accel_step];
+lower = max(grid_peak - 2*grid_step, [velocity_low, -accel_limit]);
+upper = min(grid_peak + 2*grid_step, [velocity_high, accel_limit]);
+params = @(u) min(upper, max(lower, grid_peak + (u-1).*grid_step));
+match_power = @(x) abs(sum(signal .* exp(-1j*4*pi/lambda * ...
+    (x(1)*tau + x(2)*tau.^2/2))))^2 / (N*signal_energy);
+u_opt = fminsearch(@(u) -match_power(params(u)), [1, 1]);
+refined = params(u_opt);
+refined_power = match_power(refined);
+if refined_power > peak_power
+    velocity_est = refined(1);
+    accel_est = refined(2);
+    peak_power = refined_power;
+end
 initial_velocity_est = velocity_est - accel_est*t_center;
 fprintf('二维匹配滤波中心速度: %.6f m/s\n', velocity_est);
 fprintf('二维匹配滤波起始速度: %.6f m/s\n', initial_velocity_est);
 fprintf('二维匹配滤波加速度: %.4f m/s^2\n', accel_est);
 fprintf('峰值归一化匹配功率: %.6f\n', peak_power);
-if accel_idx == 1 || accel_idx == numel(accel_grid) || ...
-        velocity_idx == 1 || velocity_idx == numel(velocity_grid)
+if abs(accel_est) == accel_limit || velocity_est == velocity_low || ...
+    velocity_est == velocity_high
     warning('Job4_estimateG2:PeakAtBoundary', ...
         '匹配峰位于搜索边界，请检查速度或加速度搜索范围。');
 end
@@ -107,7 +126,7 @@ axis xy;
 colormap(turbo);
 cb = colorbar;
 cb.Label.String = '相对峰值匹配功率 (dB)';
-clim([-40, 0]);
+clim([-30, 0]);
 hold on;
 plot(velocity_est, accel_est, 'wx', 'LineWidth', 2, 'MarkerSize', 12);
 xline(center_velocity, '--w', 'CZT 中心速度');
